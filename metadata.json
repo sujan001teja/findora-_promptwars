@@ -1,0 +1,6 @@
+{
+  "name": "FINDORA",
+  "description": "AI-Powered Lost & Found Detective — Lost Today. Found Tomorrow. Intelligent multimodal item matching, privacy-preserving ownership verification, and guided recovery.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
