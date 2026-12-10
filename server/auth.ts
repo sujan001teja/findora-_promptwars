@@ -3,11 +3,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Request, Response } from 'express';
 import { getApp, getApps, initializeApp } from 'firebase-admin/app';
-import { getAuth } from 'firebase-admin/auth';
+import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
+import { getSessionSecret } from './security';
 
-const ADMIN_EMAIL = 'dadisujanteja@gmail.com';
 const COOKIE_NAME = 'findora_sid';
-const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+const SESSION_SECRET = getSessionSecret(process.env);
 
 export interface ActorContext {
   uid: string;
@@ -15,6 +15,13 @@ export interface ActorContext {
   emailVerified: boolean;
   isAdmin: boolean;
   isAuthenticated: boolean;
+}
+
+export class AuthenticationError extends Error {
+  constructor(message: string, public readonly statusCode: number = 401) {
+    super(message);
+    this.name = 'AuthenticationError';
+  }
 }
 
 let authInitAttempted = false;
@@ -29,14 +36,9 @@ function ensureFirebaseAdminAuth(): boolean {
     const raw = fs.readFileSync(configPath, 'utf8');
     const cfg = JSON.parse(raw) as { projectId?: string };
     const projectId = typeof cfg.projectId === 'string' ? cfg.projectId.trim() : '';
-    if (!projectId || projectId === 'remixed-project-id') {
-      return false;
-    }
-    if (getApps().length === 0) {
-      initializeApp({ projectId });
-    } else {
-      getApp();
-    }
+    if (!projectId || projectId === 'remixed-project-id') return false;
+    if (getApps().length === 0) initializeApp({ projectId });
+    else getApp();
     firebaseAdminEnabled = true;
     return true;
   } catch {
@@ -70,8 +72,11 @@ function parseCookies(cookieHeader: string | undefined): Record<string, string> 
     const eqIdx = part.indexOf('=');
     if (eqIdx <= 0) continue;
     const k = part.slice(0, eqIdx).trim();
-    const v = decodeURIComponent(part.slice(eqIdx + 1).trim());
-    out[k] = v;
+    try {
+      out[k] = decodeURIComponent(part.slice(eqIdx + 1).trim());
+    } catch {
+      // Ignore malformed cookie values and issue a new guest session below.
+    }
   }
   return out;
 }
@@ -79,10 +84,7 @@ function parseCookies(cookieHeader: string | undefined): Record<string, string> 
 function isHttpsRequest(req: Request): boolean {
   if (req.secure) return true;
   const xfProto = req.headers['x-forwarded-proto'];
-  if (typeof xfProto === 'string' && xfProto.split(',')[0].trim().toLowerCase() === 'https') {
-    return true;
-  }
-  return false;
+  return typeof xfProto === 'string' && xfProto.split(',')[0].trim().toLowerCase() === 'https';
 }
 
 export function attachGuestSessionCookie(req: Request, res: Response, guestUid: string): void {
@@ -95,55 +97,73 @@ export function attachGuestSessionCookie(req: Request, res: Response, guestUid: 
     'Max-Age=2592000',
     secure ? 'SameSite=None' : 'SameSite=Lax',
   ];
-  if (secure) {
-    parts.push('Secure', 'Partitioned');
-  }
+  if (secure) parts.push('Secure', 'Partitioned');
   res.setHeader('Set-Cookie', parts.join('; '));
 }
 
-export async function resolveActor(req: Request, res: Response): Promise<ActorContext> {
-  const authHeader = req.headers.authorization;
-  if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
-    const token = authHeader.slice(7).trim();
-    if (token && ensureFirebaseAdminAuth()) {
-      try {
-        const decoded = await getAuth().verifyIdToken(token);
-        const email = typeof decoded.email === 'string' ? decoded.email : undefined;
-        const emailVerified = Boolean(decoded.email_verified);
-        const isAdmin = Boolean(emailVerified && email === ADMIN_EMAIL);
-        return {
-          uid: decoded.uid,
-          email,
-          emailVerified,
-          isAdmin,
-          isAuthenticated: true,
-        };
-      } catch {
-        // Invalid or expired Firebase token; fall through to guest session
-      }
-    }
-  }
+export interface ActorResolverDependencies {
+  ensureAuth: () => boolean;
+  verifyIdToken: (token: string) => Promise<DecodedIdToken>;
+}
 
-  const cookies = parseCookies(req.headers.cookie);
-  const existingCookie = cookies[COOKIE_NAME];
-  if (existingCookie) {
-    const verifiedUid = verifySignedSessionId(existingCookie);
-    if (verifiedUid) {
+/** Dependency-injected resolver allows auth decisions to be tested without Firebase credentials. */
+export function createActorResolver(dependencies: ActorResolverDependencies) {
+  return async (req: Request, res: Response): Promise<ActorContext> => {
+    const authHeader = req.headers.authorization;
+    if (authHeader !== undefined) {
+      const match = /^Bearer\s+(\S+)$/i.exec(authHeader);
+      if (!match) throw new AuthenticationError('Invalid bearer token.', 401);
+      if (!dependencies.ensureAuth()) {
+        throw new AuthenticationError('Authentication service is temporarily unavailable.', 503);
+      }
+
+      let decoded: DecodedIdToken;
+      try {
+        decoded = await dependencies.verifyIdToken(match[1]);
+      } catch {
+        throw new AuthenticationError('Invalid or expired authentication token.', 401);
+      }
+      if (!decoded.uid) throw new AuthenticationError('Invalid authentication token.', 401);
+
+      const email = typeof decoded.email === 'string' ? decoded.email : undefined;
+      const emailVerified = decoded.email_verified === true;
       return {
-        uid: verifiedUid,
-        emailVerified: false,
-        isAdmin: false,
-        isAuthenticated: false,
+        uid: decoded.uid,
+        email,
+        emailVerified,
+        // Admin privileges must be explicitly granted as a Firebase custom claim.
+        isAdmin: emailVerified && decoded.admin === true,
+        isAuthenticated: true,
       };
     }
-  }
 
-  const freshGuestUid = `guest-${crypto.randomBytes(8).toString('hex')}`;
-  attachGuestSessionCookie(req, res, freshGuestUid);
-  return {
-    uid: freshGuestUid,
-    emailVerified: false,
-    isAdmin: false,
-    isAuthenticated: false,
+    const cookies = parseCookies(req.headers.cookie);
+    const existingCookie = cookies[COOKIE_NAME];
+    if (existingCookie) {
+      const verifiedUid = verifySignedSessionId(existingCookie);
+      if (verifiedUid) {
+        return {
+          uid: verifiedUid,
+          emailVerified: false,
+          isAdmin: false,
+          isAuthenticated: false,
+        };
+      }
+    }
+
+    // Guests remain supported when no bearer token was supplied.
+    const freshGuestUid = `guest-${crypto.randomBytes(8).toString('hex')}`;
+    attachGuestSessionCookie(req, res, freshGuestUid);
+    return {
+      uid: freshGuestUid,
+      emailVerified: false,
+      isAdmin: false,
+      isAuthenticated: false,
+    };
   };
 }
+
+export const resolveActor = createActorResolver({
+  ensureAuth: ensureFirebaseAdminAuth,
+  verifyIdToken: (token) => getAuth().verifyIdToken(token),
+});
